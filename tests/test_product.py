@@ -81,7 +81,7 @@ def test_management_requires_confirmation_and_dispatches_explicit_transport(monk
 def test_backup_and_changes_are_integrated(monkeypatch, tmp_path):
     baselines = []
     def invoke(op,args,cfg=None,**kw):
-        if op == 'list': return {'ok':True,'result':{'entries':[],'complete':True}}
+        if op == 'list': return {'ok':True,'result':{'entries':[],'complete':True,'backup_owner':'a'*64}}
         if op == 'changes':
             baselines.append(args.get('baseline'))
             return {'ok':True,'result':{'snapshot':{'doc':'version'},'added':['doc'],'modified':[],'removed':[], 'complete': True}}
@@ -93,6 +93,57 @@ def test_backup_and_changes_are_integrated(monkeypatch, tmp_path):
     second = json.loads(tools.remarkable_changes({}))
     assert baselines == [None, {'doc':'version'}]
     assert first['baseline_created'] is True and second['baseline_created'] is False
+
+
+def test_change_baseline_reset_is_preserved_and_owner_is_private(monkeypatch, tmp_path):
+    owner = 'a' * 64
+    def invoke(op, args, cfg=None, **kw):
+        assert op == 'changes'
+        old = args.get('baseline')
+        return {'ok': True, 'result': {'complete': True, 'baseline_created': not old or old['owner'] != owner,
+                                        'snapshot': {'schema': 1, 'refs': [], 'owner': owner}}}
+    monkeypatch.setattr(tools, '_call_sidecar', invoke)
+    assert json.loads(tools.remarkable_changes({}))['baseline_created']
+    assert not json.loads(tools.remarkable_changes({}))['baseline_created']
+    owner = 'b' * 64
+    switched = tools.remarkable_changes({})
+    assert json.loads(switched)['baseline_created'] and owner not in switched
+    assert not json.loads(tools.remarkable_changes({}))['baseline_created']
+
+
+def test_cloud_backup_fences_each_download_to_the_listing_owner(monkeypatch, tmp_path):
+    owner = 'e' * 64
+    def invoke(op, args, cfg=None, **kw):
+        assert args['backup'] is True
+        if op == 'list':
+            return {'ok': True, 'result': {'backup_owner': owner, 'complete': True,
+                                           'entries': [{'id':'previous-id','type':'file'}]}}
+        assert op == 'download' and args['expected_owner'] == owner
+        return {'ok': False, 'code': 'BACKUP_SOURCE_MISMATCH'}
+    monkeypatch.setattr(tools, '_call_sidecar', invoke)
+    result = tools.remarkable_backup({'destination': str(tmp_path)})
+    assert json.loads(result)['errors'][0]['code'] == 'BACKUP_SOURCE_MISMATCH'
+    assert 'previous-id' not in result and owner not in result
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('transport,setting', [('usb', 'usb_url'), ('ssh', 'ssh_host')])
+def test_local_backup_is_bound_to_configured_endpoint_without_disclosing_it(monkeypatch, tmp_path, transport, setting):
+    calls = []
+    def dispatch(op, args, cfg, **kw):
+        calls.append(op)
+        return {'ok': True, 'result': {'transport': transport, 'entries': [], 'complete': True}}
+    monkeypatch.setattr(tools, '_dispatch', dispatch)
+    cfg = {'transport': transport, setting: 'http://first.invalid' if transport == 'usb' else 'first.invalid'}
+    request = {'destination': str(tmp_path)}
+    assert json.loads(tools.remarkable_backup(request, config=cfg))['complete']
+    saved = (tmp_path / 'manifest.json').read_text()
+    assert 'first.invalid' not in saved
+    cfg[setting] = cfg[setting].replace('first', 'second')
+    switched = tools.remarkable_backup(request, config=cfg)
+    assert json.loads(switched)['errors'][0]['code'] == 'BACKUP_SOURCE_MISMATCH'
+    assert 'second.invalid' not in switched and calls == ['list']
+    assert (tmp_path / 'manifest.json').read_text() == saved
 
 
 def test_export_downloads_archive_and_cleans_temporary_copy(monkeypatch, tmp_path):
@@ -224,10 +275,66 @@ def test_missing_node_advice_matches_bundled_engine_requirement(monkeypatch):
 
 
 
+@pytest.mark.parametrize('tool,args', [
+    ('mkdir', {'name': 'Folder'}),
+    ('mkdir', {'name': 'Folder', 'parent': None}),
+    ('manage', {'id': 'doc', 'action': 'move', 'confirm': True}),
+    ('manage', {'id': 'doc', 'action': 'restore', 'confirm': True}),
+    ('list', {'include_trash': 'false'}),
+    ('list', {'include_tags': 'false'}),
+    ('list', {'refresh': 'false'}),
+    ('changes', {'reset': 'false'}),
+])
+def test_reject_implicit_root_and_string_booleans_before_dispatch(monkeypatch, tool, args):
+    monkeypatch.setattr(tools, '_call_sidecar', lambda *a, **kw: pytest.fail('Unexpected cloud call'))
+    assert json.loads(getattr(tools, 'remarkable_' + tool)(args))['code'] == 'BAD_ARGS'
 
 
+def test_paged_tool_output_does_not_include_private_whole_library_cursor(monkeypatch):
+    page = {'entries': [{'id': 'selected'}], 'next_cursor': 'encoded-whole-library',
+            'next_offset': 1, 'has_more': True}
+    monkeypatch.setattr(tools, '_call_sidecar', lambda *a, **kw: {'ok': True, 'result': dict(page)})
+    result = json.loads(tools.remarkable_list({'limit': 1}))
+    assert result == {'entries': page['entries'], 'next_offset': 1, 'has_more': True}
+    # The backup code uses the internal cursor to verify its snapshot.
+    assert tools._dispatch('list', {})['result']['next_cursor'] == page['next_cursor']
 
 
+def test_sidecar_uses_same_relative_paths_as_caller(tmp_path, monkeypatch):
+    import sys
+    monkeypatch.chdir(tmp_path)
+    sidecar = tmp_path / 'replaceable-plugin' / 'sidecar.py'
+    sidecar.parent.mkdir()
+    sidecar.write_text(
+        'import json, os, sys\n'
+        'from pathlib import Path\n'
+        'args = json.loads(sys.stdin.readline())["args"]\n'
+        'result = {key: str(Path(value).absolute()) for key, value in {**args, '
+        '"token":os.environ["RMAPI_JS_TOKEN_FILE"], "state":os.environ["RMAPI_JS_CACHE_DIR"]}.items()}\n'
+        'print(json.dumps({"id":1, "ok":True, "result":result}))\n',
+        encoding='utf-8')
+    monkeypatch.setattr(tools, '_SIDECAR', sidecar)
+    cfg = {'node_path': sys.executable, 'token_file': 'token', 'state_dir': 'state'}
+    response = tools._call_sidecar('fixture', {'path': 'doc.pdf', 'outPath': 'download.zip'}, cfg)
+    assert response['result'] == {'path': str(tmp_path / 'doc.pdf'), 'outPath': str(tmp_path / 'download.zip'),
+                                  'token': str(tmp_path / 'token'), 'state': str(tmp_path / 'state')}
 
 
-
+@pytest.mark.parametrize('stdout,returncode', [
+    ('', 1),
+    ('invalid', 0),
+    ('{"id":2,"ok":true,"result":{}}', 0),
+    ('{"id":1,"ok":true,"result":[]}', 0),
+    ('{"id":1,"ok":true,"result":{}}', 1),
+])
+def test_lost_write_response_prevents_blind_retry(monkeypatch, stdout, returncode):
+    from types import SimpleNamespace
+    calls = []
+    def run(*args, **kwargs):
+        calls.append(1)
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr='private failure details')
+    monkeypatch.setattr(tools.subprocess, 'run', run)
+    result = json.loads(tools.remarkable_mkdir({'name': 'Fixture', 'parent': ''}))
+    assert result['code'] == 'WRITE_OUTCOME_UNKNOWN'
+    assert result['details']['retry_safe'] is False and calls == [1]
+    assert 'private failure details' not in result['error']

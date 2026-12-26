@@ -219,3 +219,80 @@ def test_local_backup_can_resume_without_overwriting_transport_outputs(usb, tmp_
     assert failed['complete'] is False
     assert (tmp_path / 'backup' / (doc_id + '.zip')).read_bytes() != state['archive']
     assert sorted(path.name for path in (tmp_path / 'backup').iterdir()) == [doc_id + '.zip', 'manifest.json']
+
+
+def test_local_backup_walks_all_pages_once_per_run(usb, tmp_path):
+    state, config = usb
+    state['entries'] = [
+        {'ID': f'{n:08x}-1111-4111-8111-111111111111',
+         'VissibleName': 'Notes', 'Type': 'DocumentType'}
+        for n in range(201)]
+    state['archive'] = (ROOT / 'tests' / 'fixtures' / 'render-notebook.rmdoc').read_bytes()
+    args = {'transport': 'usb', 'destination': str(tmp_path / 'backup'), 'max_items': 1}
+    first = json.loads(tools.remarkable_backup(args, config=config))
+    assert first['pending'] == 200 and first['downloaded'] == 1
+    assert state['requests'].count(('GET', '/documents/')) == 1
+    second = json.loads(tools.remarkable_backup(args, config=config))
+    assert second['pending'] == 199 and second['skipped'] == 1
+    assert state['requests'].count(('GET', '/documents/')) == 2
+
+
+def test_same_usb_address_with_an_unrelated_library_preserves_the_prior_backup(usb, tmp_path):
+    state, config = usb
+    previous = '11111111-1111-4111-8111-111111111111'
+    state['entries'] = [{'ID': previous, 'VissibleName': 'Previous', 'Type': 'DocumentType'}]
+    state['archive'] = (ROOT / 'tests' / 'fixtures' / 'render-notebook.rmdoc').read_bytes()
+    args = {'transport': 'usb', 'destination': str(tmp_path)}
+    assert json.loads(tools.remarkable_backup(args, config=config))['complete']
+    manifest = (tmp_path / 'manifest.json').read_bytes()
+    state['entries'][0]['ID'] = '22222222-2222-4222-8222-222222222222'
+    state['requests'].clear()
+    result = json.loads(tools.remarkable_backup(args, config=config))
+    assert result['errors'][0]['code'] == 'BACKUP_SOURCE_MISMATCH'
+    assert state['requests'] == [('GET', '/documents/')]
+    assert previous not in json.dumps(result)
+    assert (tmp_path / 'manifest.json').read_bytes() == manifest
+
+
+def test_cloud_source_switch_through_real_stdio_keeps_identity_private(tmp_path, monkeypatch):
+    # Exercise the actual JSON-lines protocol and snapshot files with an
+    # injected in-memory API. This fixture never constructs a network client.
+    app = load('integration_source_tools', 'tools.py')
+    bridge = tmp_path / 'fixture.mjs'
+    bridge.write_text('import {createHandlers,runStdio} from ' + json.dumps(app._SIDECAR.as_uri()) + ';\n' + """
+const account = process.env.FIXTURE_ACCOUNT;
+const id = 'doc-' + account;
+const api = {
+  deviceId: 'private-device-' + account,
+  listRefs: async () => [{id, hash:'version'}],
+  getDocumentArchive: async () => Buffer.from('archive-' + account),
+  raw: {
+    getEntries: async () => ({entries:[{id:id+'.metadata'}]}),
+    getHash: async () => Buffer.from(JSON.stringify({visibleName:'Fixture',type:'DocumentType',parent:''})),
+  }
+};
+await runStdio({handlers:createHandlers({getApi:async()=>api})});
+""", encoding='utf-8')
+    monkeypatch.setattr(app, '_SIDECAR', bridge)
+    monkeypatch.setenv('FIXTURE_ACCOUNT', 'first')
+    cfg = {'state_dir': str(tmp_path / 'state'), 'node_path': 'node'}
+    request = {'destination': str(tmp_path / 'backup')}
+    first = app.remarkable_changes({}, config=cfg)
+    backup = app.remarkable_backup(request, config=cfg)
+    assert json.loads(first)['added'] == ['doc-first']
+    assert json.loads(backup)['complete']
+    manifest = (tmp_path / 'backup' / 'manifest.json').read_text()
+    owner = json.loads(manifest)['source']['owner']
+    assert owner not in first + backup + app.remarkable_list({}, config=cfg)
+    for path in [tmp_path / 'state' / name for name in ('metadata-cache.json', 'changes.json')]:
+        assert 'private-device-' not in path.read_text()
+    assert 'private-device-' not in manifest
+    monkeypatch.setenv('FIXTURE_ACCOUNT', 'second')
+    switched = app.remarkable_changes({}, config=cfg)
+    blocked = app.remarkable_backup(request, config=cfg)
+    assert json.loads(switched)['baseline_created'] is True
+    assert json.loads(switched)['added'] == ['doc-second'] and json.loads(switched)['removed'] == []
+    assert json.loads(blocked)['errors'][0]['code'] == 'BACKUP_SOURCE_MISMATCH'
+    assert all(value not in switched + blocked for value in (owner, 'private-device-', 'doc-first'))
+    assert (tmp_path / 'backup' / 'manifest.json').read_text() == manifest
+    assert (tmp_path / 'backup' / 'doc-first.zip').read_bytes() == b'archive-first'

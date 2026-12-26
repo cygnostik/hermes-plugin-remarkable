@@ -1,6 +1,6 @@
 # reMarkable for Hermes
 
-Send documents to your tablet. Bring your notes back into reach of your agent.
+Send a draft to your reMarkable for a quiet read. Bring your notebook pages back to Hermes to plan the next revision.
 
 ![reMarkable for Hermes — a paper-like tablet beside scientific sketches, with a discreet ProDyn.ai credit](docs/media/remarkable-hermes-header.png)
 
@@ -37,6 +37,23 @@ Enrollment opens the account-pairing page and accepts the one-time code in a mas
 > Show my reMarkable folders.
 
 Cloud setup explicitly installs the pinned Node sidecar; it does not run during plugin import. Uploads send the local PDF/EPUB you authorize to your reMarkable account. Device credentials remain in the Hermes profile, outside the plugin installation; the plugin does not encrypt them. Protect that directory and keep credentials out of bug reports.
+
+## Update an existing installation
+
+Run these commands in the same Hermes profile you used for enrollment.
+
+```bash
+hermes plugins update remarkable
+hermes remarkable setup-cloud
+```
+
+If you use notebook rendering, run `hermes remarkable setup-renderer` as well.
+This release updates both dependency sets. Setup preserves your existing renderer
+environment and device enrollment. Start a new Hermes conversation after setup.
+
+Older backup manifests gain SHA-256 checksums when their archives match fresh
+downloads. If you see `LOCAL_CONFLICT`, keep the local copy and use a new backup
+directory or move that file aside before retrying. See [backup details](GUIDE.md#backups).
 
 ## Before exporting a notebook
 

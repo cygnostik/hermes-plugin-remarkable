@@ -33,7 +33,7 @@ are downloaded by the user-run setup, not vendored in this plugin.
 |---|---|---|
 | rmscene | 0.8.0 | MIT, https://github.com/ricklupton/rmscene |
 | PyMuPDF / MuPDF | 1.27.2.3 | AGPL-3.0 or commercial Artifex license, https://pymupdf.readthedocs.io/en/latest/about.html#license-and-copyright |
-| Pillow | 12.1.1 | MIT-CMU, https://github.com/python-pillow/Pillow |
+| Pillow | 13.0.0 | MIT-CMU, https://github.com/python-pillow/Pillow |
 | packaging | 23.2 | Apache-2.0 / BSD-2-Clause, https://github.com/pypa/packaging |
 
 **PyMuPDF is not permissively licensed.** Its AGPL obligations or an appropriate

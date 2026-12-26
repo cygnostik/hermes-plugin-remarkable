@@ -33,7 +33,7 @@ class ArchiveError(ValueError):
 def _error(exc):
     if isinstance(exc, ImportError):
         return {'ok': False, 'complete': False, 'code': 'DEPENDENCY_MISSING', 'error':
-                'Renderer dependency unavailable. Create an external Python 3.11 renderer venv and run '
+                'Renderer dependency unavailable. Create an external Python 3.13 renderer venv and run '
                 'uv pip install --python <external-renderer-venv-python> -r requirements-render.txt. '
                 'Do not install into Hermes or bundle the venv inside the plugin. ' + str(exc)}
     return {'ok': False, 'complete': False, 'code': getattr(exc, 'code', 'RENDER_ERROR'), 'error': str(exc)}

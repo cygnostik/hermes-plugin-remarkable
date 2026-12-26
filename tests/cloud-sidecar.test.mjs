@@ -284,6 +284,43 @@ test('changes compares provided immutable refs, including additions modification
   assert.deepEqual(f.calls.refs, [true, true]);
 });
 
+test('change baselines never report refs from a different enrollment or an unbound legacy snapshot', async () => {
+  const f = fixture([{ id: 'previous-private', name: 'Old account' }]);
+  const old = await f.service.changes();
+  f.api.deviceId = 'next-private-device';
+  f.records.clear(); f.records.set('new', { id: 'new', name: 'New account' });
+  for (const baseline of [old.snapshot, { schema: 1, refs: old.snapshot.refs }]) {
+    const next = await f.service.changes({ baseline });
+    assert.equal(next.baseline_created, true);
+    assert.deepEqual(next.changed, ['new']);
+    assert.deepEqual(next.removed, []);
+    assert.doesNotMatch(JSON.stringify(next), /previous-private|next-private-device/);
+    const unchanged = await f.service.changes({ baseline: next.snapshot });
+    assert.equal(unchanged.baseline_created, false);
+    assert.deepEqual(unchanged.changed, []);
+  }
+});
+
+test('backup requests check the enrollment before accessing old IDs or delivering a later page', async t => {
+  const dir = await scratch(t);
+  const f = fixture([{ id: 'previous', name: 'Old account' }]);
+  const listing = await f.service.list({ backup: true });
+  assert.match(listing.backup_owner, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(listing), /private-device/);
+  assert.equal((await f.service.list()).backup_owner, undefined);
+  f.api.deviceId = 'another-private-device';
+  const before = f.calls.refs.length;
+  const args = { backup: true, expected_owner: listing.backup_owner };
+  await assert.rejects(f.service.list(args), { code: 'BACKUP_SOURCE_MISMATCH' });
+  await assert.rejects(f.service.download({ ...args, id: 'previous', format:'archive', outPath:join(dir,'local.zip') }),
+    { code: 'BACKUP_SOURCE_MISMATCH' });
+  assert.equal(f.calls.refs.length, before);
+  assert.deepEqual(await readdir(dir), []);
+  delete f.api.deviceId;
+  await assert.rejects(f.service.list({ backup: true }), { code: 'SOURCE_UNAVAILABLE' });
+  await assert.rejects(f.service.changes(), { code: 'SOURCE_UNAVAILABLE' });
+});
+
 test('disk cache is scoped by API device identity and never freezes missing refs', async t => {
   const dir = await scratch(t);
   const f = fixture([{ id: 'a', name: 'Alpha' }, { id: 'b', name: 'Beta', fail: true }]);
@@ -335,6 +372,7 @@ function fixture(items) {
   const records = new Map(items.map(item => [item.id, structuredClone(item)]));
   const calls = { refs: [], reads: 0 };
   const api = {
+    deviceId: 'fixture-private-device',
     async listRefs(refresh) { calls.refs.push(refresh); return [...records.values()].map(x => ({ id: x.id, hash: x.hash ?? `ref-${x.id}` })); },
     raw: {
       async getEntries(ref) {
@@ -413,4 +451,22 @@ test('listing refresh bypasses successful metadata cache and retries failed refs
   assert.equal(refreshed.entries.find(x => x.id === 'a').name, 'Fresh');
   assert.deepEqual(f.calls.refs, [true, true, true]);
   assert.equal(f.calls.clears, 1);
+});
+
+test('restore requires a trashed item and an explicit destination, including for inherited trash', async () => {
+  const f = await storageFixture();
+  const service = createCloudService({ getApi: async () => f.api });
+  const folder = await service.mkdir({ name: 'Folder', parent: '' });
+  const child = await service.mkdir({ name: 'Child', parent: folder.id });
+  const restore = { id: child.id, action: 'restore', confirm: true };
+  const commits = f.calls.commits;
+  await assert.rejects(service.manage({ ...restore, parent: '' }), { code: 'BAD_ARGS' });
+  assert.equal(f.calls.commits, commits);
+  await service.manage({ id: folder.id, action: 'trash', confirm: true });
+  await assert.rejects(service.manage(restore), { code: 'BAD_ARGS' });
+  await assert.rejects(service.manage({ ...restore, action: 'move', parent: '' }), { code: 'BAD_ARGS' });
+  assert.equal(f.calls.commits, commits + 1);
+  const result = await service.manage({ ...restore, parent: '' });
+  assert.equal(result.entry.parent, '');
+  assert.equal(result.verified, true);
 });

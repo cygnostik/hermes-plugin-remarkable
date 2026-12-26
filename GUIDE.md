@@ -9,7 +9,7 @@ Browse your tablet library, send documents to folders, bring notes back as PDF/P
 ## Start here
 
 1. Install from the standalone repository: `hermes plugins install https://github.com/cygnostik/hermes-plugin-remarkable`, then `hermes plugins enable remarkable`. The plugin is also listed in the Hermes catalog as `remarkable`.
-2. Have **Node.js 22+ and npm** available on PATH, or configure `node_path`. Have `uv` available if you want notebook rendering. Windows AMD64 with Python 3.11 is the tested native-rendering platform; Linux wheels require glibc 2.39+, macOS wheels require macOS 15+.
+2. Have **Node.js 22+ and npm** available on PATH, or configure `node_path`. Have `uv` available if you want notebook rendering. New renderer environments use CPython 3.13. Linux wheels require glibc 2.39+ and macOS wheels require macOS 15+.
 3. In **your own terminal**, run:
 
    ```text
@@ -70,11 +70,38 @@ For unsupported material, retain the raw archive and use an official tablet/app 
 
 ### Backups
 
-Backups use stable document-ID filenames and `manifest.json` to preserve names and folder hierarchy. Rerun the same destination and scope to resume. Remote removals are reported but **never delete local copies**. Errors and pending work prevent `complete: true`. This is a best-effort snapshot, not a transactional capture of all simultaneous tablet edits.
+Backups use stable document-ID filenames and `manifest.json` to preserve names and folder hierarchy. Rerun with the same device, transport, destination and scope to resume. Remote removals are reported but **never delete local copies**. Errors and pending work prevent `complete: true`. This is a best-effort snapshot of a changing library.
+
+Each manifest records the transport and a private source digest. Cloud backups
+check the enrolled device on each listing and download. USB and SSH check the
+configured endpoint. These local protocols cannot prove which physical tablet
+is connected at a reused address, so keep a separate directory per tablet.
+A complete local listing with no previously known IDs also stops the backup.
+For `BACKUP_SOURCE_MISMATCH`, reconnect the original source or choose a new
+destination. A legacy manifest requires a complete listing containing its
+previous IDs and fresh verification of existing archives.
+
+New POSIX backup directories use mode `0700`. New archives and manifests use
+`0600`. Check permissions on existing destinations and use a private directory
+on Windows. Each saved archive gets a SHA-256 checksum. The backup verifies
+that checksum before reuse or replacement. Older manifests gain checksums only
+when a fresh download matches the saved archive byte for byte. A regenerated
+ZIP can have different timestamps even if the document is unchanged. On
+`LOCAL_CONFLICT`, keep the local file and choose a new destination or move the
+file aside before rerunning.
+
+Cloud backups reuse unchanged versions. If the version changes between listing and download, the backup keeps the earlier archive and reports `VERSION_CONFLICT`. Run the backup again to refresh it. USB and SSH lack immutable versions, so each full pass downloads every document. For a pass split by `max_items`, `resumed` marks earlier copies with matching listing metadata and verified contents. Run another full pass if the tablet changed during the backup.
+
+### Change reports
+
+`remarkable_changes` starts a fresh baseline after the enrolled device changes
+or when the old snapshot lacks a device binding. The first report lists current
+documents as added and sets `baseline_created` to true. It never reports removals
+from a previous device. The device digest stays in private local state.
 
 ### Writes
 
-Folder targeting is explicit, including `parent: ""` when root is deliberately intended. Management requires `confirm: true` after authorization for the specific change. Keep the listing's opaque version for conflict-sensitive requests. A timed-out write may have completed: inspect the destination before retrying. No blind retry through a different transport.
+Supply a destination `parent` for uploads, folder creation, moves and restores. Use `parent: ""` for the library root. Restore applies only to an item in trash, including an item inside a trashed folder. Management requires `confirm: true` after authorization for the specific change. Keep the listing's opaque version for conflict-sensitive requests. A timed-out write or lost response may mean the write completed. Inspect the destination before retrying.
 
 ## Configuration
 
@@ -102,7 +129,7 @@ hermes config set plugins.entries.remarkable.settings.token_file "C:/path/to/exi
 
 Settings bind to each plugin registration instead of sharing a global configuration across profiles. Credentials and state stay outside the installation and survive replacement. Temporary sessions are cached beside the device token as `<token_file>.session.json`, bound to the exact device credential and renewed before expiry. Both files contain credentials and are **not encrypted by this plugin**; protect your OS account/directory ACL and revoke pairings from your reMarkable account if necessary. Never include tokens, downloaded notes, caches, or backup manifests in public bug reports.
 
-`setup-renderer` uses `uv` and pinned requirements in a separate Python environment. It does not replace Hermes packages. Cloud transfers do not require native rendering dependencies. Native renderer availability is platform-dependent; consult the acceptance evidence for actually tested platforms.
+`setup-renderer` uses `uv` and pinned requirements in a separate Python environment. Fresh installs use CPython 3.13 to match the native wheel metadata. Setup reuses an existing renderer environment. On Python 3.11, `uv pip check` can flag the wheel even when the renderer works. See [tested platforms](ACCEPTANCE.md) before changing a working environment. Cloud transfers do not require native rendering dependencies.
 
 ## Local tablet access
 
@@ -120,6 +147,7 @@ After `hermes plugins update remarkable` (or replacing the source directory), ru
 ## Troubleshooting
 
 - **NO_TOKEN:** enroll locally or configure an existing token-file path; never paste its contents.
+- **EACCES during pairing:** use a private, writable directory owned by your account. On macOS and Linux, only the owner should have access to that directory. Use an absolute path when configuring `token_file` so different working directories resolve it consistently.
 - **AUTH_FAILED with existing enrollment:** run `hermes remarkable clear-session`, then retry a read such as `status`. This removes only the cached session, not device enrollment. If the device credential was revoked, use the masked enrollment flow. Never automatically replay a failed write.
 - **NO_NODE:** install a supported Node release or configure its executable.
 - **RENDERER_MISSING:** run `hermes remarkable setup-renderer`. Keep platform/install errors for diagnosis; no account credential is needed.

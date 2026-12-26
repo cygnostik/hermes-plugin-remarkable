@@ -284,3 +284,17 @@ test('request expiry during auth never publishes temporary credentials', async t
   await assert.rejects(requestContext.run(context, () => getApi('synthetic-device-A')), { code: 'REQUEST_EXPIRED' });
   assert.deepEqual(await readdir(join(f.dir, 'credentials')), ['device-token']);
 });
+
+test('enrollment validates the existing credentials directory before consuming a pairing code',
+  { skip: process.platform === 'win32' }, async t => {
+    const f = await fixture(t);
+    await chmod(join(f.dir, 'credentials'), 0o755);
+    let registrations = 0;
+    const handlers = createHandlers({ ...f, registerDevice: async () => {
+      registrations++;
+      return 'synthetic-device-B';
+    } });
+    await assert.rejects(handlers.enroll({ code: '12345678' }), { code: 'EACCES' });
+    assert.equal(registrations, 0);
+    assert.equal(await readFile(f.tokenFile, 'utf8'), 'synthetic-device-A');
+  });

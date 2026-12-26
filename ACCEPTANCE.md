@@ -17,15 +17,21 @@ A release promises the documented supported operations, not universal firmware o
 
 ## Compatibility limits
 
-See the README matrix for exact scene, pen, template and platform support. Native rendering rejects unrecognized content rather than silently omitting it. Standard ruled templates and some newer scene blocks remain unsupported by the pinned engine. Preserve source archives; use official/device-rendered exports for unsupported documents. No handwriting OCR is included.
+See the [compatibility matrix](GUIDE.md#native-rendering-compatibility) for exact scene, pen, template and platform support. Native rendering rejects unrecognized content rather than silently omitting it. Standard ruled templates and some newer scene blocks remain unsupported by the pinned engine. Preserve source archives; use official/device-rendered exports for unsupported documents. No handwriting OCR is included.
+
+On macOS arm64, synthetic notebook PDF and PNG tests and the separate worker
+passed under CPython 3.13.14 and an existing 3.11.15 environment. The pinned
+`rm-lines-sys` wheels declare `cp313` internally. Only the 3.13 environment
+passed `uv pip check`. These runs used no live account or physical tablet.
 
 The native renderer is optional and includes AGPL/commercial PyMuPDF; review `THIRD_PARTY_NOTICES.md` before installation or redistribution. Cloud operations do not require the renderer.
 
 ## Reproducible verification
 
-Use Python 3.11+, Node.js 22+, npm and uv. Install the pinned test/native requirements into a virtual environment outside the plugin directory, install the sidecar lockfile, and run:
+Use CPython 3.13, Node.js 22+, npm and uv. Install the pinned test/native requirements into a virtual environment outside the plugin directory and install the sidecar lockfile. Set `REMARKABLE_TEST_RENDERER_PYTHON` to the full path of the environment's Python executable to require the worker test. In that environment, run the following commands.
 
 ```text
+uv pip check
 python -m pytest tests/ -q -rs --import-mode=importlib -W error
 npm --prefix sidecar test
 hermes plugins validate .

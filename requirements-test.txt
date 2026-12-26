@@ -1,5 +1,5 @@
 # Test-only dependencies, separate from the Hermes and renderer runtime contracts.
-pytest==9.0.2
+pytest==9.0.3
 iniconfig==2.3.0
 packaging==23.2
 pluggy==1.6.0

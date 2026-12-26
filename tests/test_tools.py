@@ -110,14 +110,15 @@ def test_error_response_gets_hint(monkeypatch):
     assert "remarkable enroll" in out["error"]
 
 
-def test_no_response_from_sidecar(monkeypatch):
+def test_no_response_from_sidecar_never_forwards_stderr(monkeypatch):
     def fake_run(cmd, input=None, **kw):
-        return FakeProc("", returncode=1, stderr="boom")
+        return FakeProc("", returncode=1, stderr="diagnostic with private fixture metadata")
 
     monkeypatch.setattr(tools.subprocess, "run", fake_run)
     out = json.loads(tools.remarkable_status({}))
     assert out["code"] == "NO_RESPONSE"
-    assert "boom" in out["error"]
+    assert "private fixture metadata" not in json.dumps(out)
+    assert "no response" in out["error"].lower()
 
 
 def test_missing_node(monkeypatch):

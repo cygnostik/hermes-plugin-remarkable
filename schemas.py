@@ -36,7 +36,8 @@ UPLOAD = schema('upload', 'Add a PDF/EPUB to an explicit folder, then verify the
 MKDIR = schema('mkdir', 'Create a folder beneath an explicit parent and verify readback.', {'name': field('string', 'Folder name.'), 'parent': PARENT}, ['name', 'parent'])
 MANAGE = schema('manage', 'Rename, move, trash or restore an explicitly authorized document/folder. Get user authorization before confirm=true. No permanent delete. expected_version prevents changing an item that changed since listing.', {
     'id': ID, 'action': field('string', 'Requested mutation.', enum=['rename', 'move', 'trash', 'restore']),
-    'name': field('string', 'New name for rename.'), 'parent': PARENT,
+    'name': field('string', 'New name for rename.'),
+    'parent': field('string', 'Required destination folder ID for move or restore. Empty string means library root.'),
     'confirm': field('boolean', 'True only after user authorized this specific change.'),
     'expected_version': field('string', 'Opaque version from the listing, when supplied.')}, ['id', 'action', 'confirm'])
 EXPORT = schema('export', 'Render notebook/annotated document archive to PDF or PNG using librm_lines. Requires isolated renderer setup. Returns unsupported-content warnings/errors rather than claiming fidelity silently.', {

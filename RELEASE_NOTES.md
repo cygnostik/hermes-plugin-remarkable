@@ -1,4 +1,15 @@
-# reMarkable 0.2.0
+# reMarkable 0.2.1
+
+- Limited local backups continue past completed files and preserve folder metadata.
+- Move, restore and folder creation check the target before writing. Stale cloud versions and ambiguous write results require a fresh read.
+- Enrollment checks the credential directory before saving. Local paths resolve consistently from the caller's working directory.
+- New POSIX backups use private permissions. SHA-256 checks protect saved archives from accidental replacement. A mismatch returns `LOCAL_CONFLICT` and preserves the file.
+- Change reports reset after enrollment changes. Backup resumes check the cloud enrollment or local endpoint and transport. Older backups require matching inventory and archive verification.
+- A missing sidecar response returns a fixed diagnostic without exposing process stderr.
+- Fresh renderer installs use CPython 3.13. Existing environments stay in place. Updated Pillow to 13.0.0, Zod to 4.6.7 and test-only pytest to 9.0.3.
+- Follow the [update steps](README.md#update-an-existing-installation) to refresh the cloud sidecar and optional renderer.
+
+## reMarkable 0.2.0
 
 Cloud-first reMarkable integration for Hermes, with 12 tools and an optional isolated native notebook renderer. Unofficial; not affiliated with reMarkable AS.
 

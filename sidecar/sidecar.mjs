@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { register } from 'rmapi-js';
-import { createSessionProvider } from './session-provider.mjs';
+import { assertCredentialDirectory, createSessionProvider } from './session-provider.mjs';
 import { assertRequestActive } from './request-context.mjs';
 import { createCloudService, CloudError } from './cloud-service.mjs';
 import { createDispatcher, failureResponse } from './protocol.mjs';
@@ -53,9 +53,13 @@ export function createHandlers(options = {}) {
     // Internal-only: invoked by the secure enrollment CLI, not model tools.
     async enroll(args = {}) {
       if (typeof args.code !== 'string' || !/^[a-zA-Z0-9]{8}$/.test(args.code)) throw new CloudError('BAD_CODE', 'Enrollment requires the eight-character one-time code');
+      // Pairing consumes a one-time code. Ensure subsequent sessions can use
+      // this directory before replacing any existing enrollment.
+      await mkdir(dirname(tokenFile), { recursive: true, mode: 0o700 });
+      await assertCredentialDirectory(tokenFile);
+      assertRequestActive();
       const token = await registerDevice(args.code, { deviceDesc: process.platform === 'win32' ? 'desktop-windows' : process.platform === 'darwin' ? 'desktop-macos' : 'desktop-linux' });
       if (typeof token !== 'string' || !token.trim()) throw new CloudError('ENROLL_FAILED', 'Enrollment returned no device token');
-      await mkdir(dirname(tokenFile), { recursive: true, mode: 0o700 });
       const temp = `${tokenFile}.${randomUUID()}.part`;
       try {
         await writeFile(temp, token, { flag: 'wx', mode: 0o600 });

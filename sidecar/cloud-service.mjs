@@ -1,6 +1,6 @@
 import { open, mkdir, link, rename, unlink, readFile } from 'node:fs/promises';
 import { dirname, basename, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertRequestActive, guardCommit } from './request-context.mjs';
@@ -22,6 +22,19 @@ const integer = (value, fallback, min, max) => {
   return value;
 };
 const refPairs = refs => refs.map(r => [r.id, r.hash]).sort((a, b) => a[0].localeCompare(b[0]));
+// Derive the binding from the API that will perform this operation, never
+// from a stale file path or a session token that rotates at refresh.
+function sourceOwner(api, required, expected) {
+  if (typeof api.deviceId !== 'string' || !api.deviceId.trim()) {
+    if (required) throw error('SOURCE_UNAVAILABLE', 'Cannot verify the enrolled backup or change-report source');
+    return undefined;
+  }
+  const owner = createHash('sha256').update('remarkable/cloud/v1\0').update(api.deviceId).digest('hex');
+  if (expected !== undefined && expected !== owner) {
+    throw error('BACKUP_SOURCE_MISMATCH', 'Backup source changed. Use the original source or a different destination.');
+  }
+  return owner;
+}
 const rootSnapshots = new AsyncLocalStorage();
 const snapshotGuarded = new WeakSet();
 function withRootSnapshot(api, fn) {
@@ -141,22 +154,26 @@ export function createCloudService({ getApi, cacheDir }) {
     if (!ref) throw error('NOT_FOUND', 'Item does not exist', { item_id: id });
     return ref;
   }
-  async function validateParent(api, parent, forbiddenId) {
+  async function parentInTrash(api, parent, forbiddenId) {
     text(parent, 'parent', true);
     const refs = new Map((await api.listRefs(true)).map(r => [r.id, r]));
     const seen = new Set();
     let id = parent;
     while (id !== '') {
-      if (id === 'trash') throw error('INVALID_PARENT', 'Destination is in trash');
+      if (id === 'trash') return true;
       if (id === forbiddenId || seen.has(id)) throw error('INVALID_PARENT', 'Destination would create a folder cycle');
       seen.add(id);
       const ref = refs.get(id);
       if (!ref) throw error('NOT_FOUND', 'Destination folder or ancestor not found');
       const { item } = await readItem(api, ref);
       if (item.type !== 'folder') throw error('NOT_FOLDER', 'Destination must be a folder');
-      if (item.deleted) throw error('INVALID_PARENT', 'Destination folder is deleted');
+      if (item.deleted) return true;
       id = item.parent;
     }
+    return false;
+  }
+  async function validateParent(api, parent, forbiddenId) {
+    if (await parentInTrash(api, parent, forbiddenId)) throw error('INVALID_PARENT', 'Destination is in trash');
   }
   async function verify(api, ref, expected, expectedKind) {
     // Readback must observe the newly published root, not the pre-write snapshot.
@@ -213,9 +230,12 @@ export function createCloudService({ getApi, cacheDir }) {
         || new Set(baseline.refs.map(r => r.id)).size !== baseline.refs.length)) {
         throw error('BAD_ARGS', 'baseline must be a snapshot returned by changes');
       }
-      const refs = await (await getApi()).listRefs(true);
-      const snapshot = { schema: 1, refs: refPairs(refs).map(([id, version]) => ({ id, version })) };
-      const before = new Map((baseline?.refs ?? []).map(r => [r.id, r.version]));
+      const api = await getApi();
+      const owner = sourceOwner(api, true);
+      const refs = await api.listRefs(true);
+      const snapshot = { schema: 1, owner, refs: refPairs(refs).map(([id, version]) => ({ id, version })) };
+      const fresh = baseline?.owner !== owner;
+      const before = new Map((fresh ? [] : baseline.refs).map(r => [r.id, r.version]));
       const after = new Map(snapshot.refs.map(r => [r.id, r.version]));
       const added = [], modified = [], removed = [];
       for (const [id, version] of after) {
@@ -224,7 +244,7 @@ export function createCloudService({ getApi, cacheDir }) {
       }
       for (const id of before.keys()) if (!after.has(id)) removed.push(id);
       removed.sort();
-      return { snapshot, added, modified, removed, changed: [...added, ...modified, ...removed].sort(), complete: true };
+      return { snapshot, baseline_created: fresh, added, modified, removed, changed: [...added, ...modified, ...removed].sort(), complete: true };
     },
     async manage(args = {}) {
       text(args.id, 'id');
@@ -232,7 +252,7 @@ export function createCloudService({ getApi, cacheDir }) {
       if (args.confirm !== true) throw error('CONFIRM_REQUIRED', 'Management requires confirm:true');
       if (args.expected_version !== undefined) text(args.expected_version, 'expected_version');
       if (args.action === 'rename') text(args.name, 'name');
-      if (args.action === 'move') text(args.parent, 'parent', true);
+      if (args.action === 'move' || args.action === 'restore') text(args.parent, 'parent', true);
       const api = await getApi();
       return withRootSnapshot(api, async () => {
         const ref = await findRef(api, args.id);
@@ -242,8 +262,13 @@ export function createCloudService({ getApi, cacheDir }) {
         if (args.action === 'rename') update.visibleName = args.name;
         if (args.action === 'trash') update.parent = 'trash';
         if (args.action === 'restore' || args.action === 'move') {
-          if (args.action === 'move' && (md.parent === 'trash' || md.deleted)) throw error('BAD_ARGS', 'Use restore for a trashed item');
-          update.parent = args.parent ?? '';
+          // A folder in trash hides all descendants, even when their own
+          // metadata is unchanged. Use the same hierarchy as the listing.
+          const trashed = md.deleted || md.parent === 'trash' ||
+            (md.parent !== '' && await parentInTrash(api, md.parent, ref.id));
+          if (args.action === 'move' && trashed) throw error('BAD_ARGS', 'Use restore for a trashed item');
+          if (args.action === 'restore' && !trashed) throw error('BAD_ARGS', 'Only trashed items may be restored');
+          update.parent = args.parent;
           await validateParent(api, update.parent, ref.id);
           if (args.action === 'restore') update.deleted = false;
         }
@@ -288,6 +313,7 @@ export function createCloudService({ getApi, cacheDir }) {
       if (!['original', 'archive'].includes(format)) throw error('BAD_ARGS', 'format must be original or archive');
       if (args.overwrite !== undefined && typeof args.overwrite !== 'boolean') throw error('BAD_ARGS', 'overwrite must be boolean');
       const api = await getApi();
+      if (args.backup === true) sourceOwner(api, true, args.expected_owner);
       const ref = await findRef(api, args.id);
       const { item } = await readItem(api, ref);
       if (!item.type.startsWith('file:')) throw error('NOT_DOCUMENT', 'Only documents can be downloaded');
@@ -320,7 +346,8 @@ export function createCloudService({ getApi, cacheDir }) {
       const filter = [parent, query, !!args.include_trash, !!args.include_tags];
       const includeTags = !!args.include_tags || !!query;
       const api = await getApi();
-      await loadDiskCache(api.deviceId);
+      const owner = sourceOwner(api, args.backup === true, args.expected_owner);
+      await loadDiskCache(owner);
       if (args.refresh) { cache.clear(); api.raw.clearCache(); }
       // Always refresh the mutable root. Immutable item refs are safe cache keys.
       const refs = await api.listRefs(true);
@@ -347,7 +374,7 @@ export function createCloudService({ getApi, cacheDir }) {
       });
       const live = new Set(refs.map(r => r.id));
       for (const id of cache.keys()) if (!live.has(id)) cache.delete(id);
-      const cacheWarning = await saveDiskCache(api.deviceId);
+      const cacheWarning = await saveDiskCache(owner);
       const items = walked.filter(Boolean);
       const byId = new Map(items.map(item => [item.id, item]));
       const hierarchyErrors = [];
@@ -376,6 +403,7 @@ export function createCloudService({ getApi, cacheDir }) {
       const nextOffset = more ? offset + entries.length : null;
       const nextCursor = more ? Buffer.from(JSON.stringify({ filter, refs: pairs, selection, offset: nextOffset })).toString('base64url') : null;
       return { entries, matched, totalRefs: refs.length, cached: hits === refs.length, offset, limit,
+        ...(args.backup === true ? { backup_owner: owner } : {}),
         cache_warning: cacheWarning, truncated: more, has_more: more, next_offset: nextOffset, next_cursor: nextCursor, partial, complete: !partial,
         code: partial ? 'PARTIAL_COVERAGE' : more ? 'TRUNCATED' : null,
         failedIds: failedIds.sort(), tagErrors: tagErrors.sort(), hierarchyErrors: [...new Set(hierarchyErrors)].sort(), walkErrors: failedIds.length,

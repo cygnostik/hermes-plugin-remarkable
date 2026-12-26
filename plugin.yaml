@@ -1,8 +1,8 @@
 manifest_version: 1
 name: remarkable
-version: 0.2.0
+version: 0.2.1
 requires_hermes: ">=0.21.3"
-description: Unofficial reMarkable tablet toolkit — cloud library, folder transfers, notebook rendering, typed text, backups, and explicit local transports
+description: "Send PDFs to your reMarkable. Bring notebook pages back as images."
 author: "Chris M. / ProDyn.ai"
 license: MIT
 python_runtime: external

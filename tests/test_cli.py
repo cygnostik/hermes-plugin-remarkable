@@ -49,6 +49,8 @@ def test_renderer_setup_requires_supported_binary_wheels(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(cli.subprocess, 'run', lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
     assert cli.main(['setup-renderer']) == 0
+    assert calls[0][1:4] == ['venv', '--python', '3.13']
+    assert Path(calls[0][-1]) == tmp_path / 'renderer-venv'
     install = calls[-1]
     assert '--only-binary' in install
     assert install[install.index('--only-binary') + 1] == ':all:'
@@ -107,3 +109,17 @@ def test_render_worker_rejects_unknown_operation_as_json():
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)['code'] == 'BAD_OP'
 
+
+
+@pytest.mark.parametrize('response,expected', [
+    ({'transport': 'usb', 'reachable': True}, 0),
+    ({'transport': 'ssh', 'reachable': True}, 0),
+    ({'transport': 'usb', 'reachable': False}, 1),
+    ({'cloud': 'ok'}, 0),
+    ({'cloud': None, 'enrolled': False}, 1),
+    ({'error': 'unavailable'}, 1),
+])
+def test_status_exit_code_tracks_selected_transport(monkeypatch, response, expected):
+    cli = load_cli()
+    monkeypatch.setattr(cli.tools, 'remarkable_status', lambda *a, **kw: json.dumps(response))
+    assert cli.main(['status']) == expected

@@ -24,7 +24,7 @@ def setup_parser(parser):
     enroll = subs.add_parser('enroll', help='Pair using a masked local code prompt (never chat)')
     enroll.add_argument('--token-file', help='Explicit durable device-token destination')
     enroll.add_argument('--no-browser', action='store_true')
-    subs.add_parser('status', help='Check cloud enrollment and access')
+    subs.add_parser('status', help='Check enrollment or the selected local transport')
     subs.add_parser('clear-session', help='Forget the cached session only; preserve device enrollment')
     subs.add_parser('setup-cloud', help='Install locked Node dependencies (requires Node 22+ and npm)')
     subs.add_parser('setup-renderer', help='Install pinned rendering dependencies into a private plugin venv')
@@ -70,6 +70,12 @@ def run(args, config=None):
         response = tools._call_sidecar('enroll', {'code': code}, config)
         code = None
         if not response.get('ok'):
+            if response.get('code') == 'WRITE_OUTCOME_UNKNOWN':
+                print('Pairing outcome unknown. Check status before trying again.', file=sys.stderr)
+                return 1
+            if response.get('code') in ('EACCES', 'EPERM'):
+                print('Use a writable, private credential directory owned by your account.', file=sys.stderr)
+                return 1
             print('Pairing failed (' + str(response.get('code', 'ERROR')) + '). Get a fresh code and retry; check Node and network access.', file=sys.stderr)
             return 1
         print('Enrolled. Device token saved outside the plugin installation. Revoke it from your reMarkable account when needed.')
@@ -77,7 +83,8 @@ def run(args, config=None):
     if command == 'status':
         result = json.loads(tools.remarkable_status({}, config=config))
         print(json.dumps(result, indent=2))
-        return 1 if result.get('error') or result.get('cloud') != 'ok' else 0
+        reachable = result.get('cloud') == 'ok' or result.get('reachable') is True
+        return 0 if reachable and not result.get('error') else 1
     if command == 'setup-renderer':
         uv = shutil.which('uv')
         if not uv:
@@ -87,7 +94,9 @@ def run(args, config=None):
         python = env / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
         commands = []
         if not python.is_file():
-            commands.append([uv, 'venv', '--python', '3.11', str(env)])
+            # The 1.4.7 native wheels declare cp313 internally. Preserve
+            # existing working environments when refreshing dependencies.
+            commands.append([uv, 'venv', '--python', '3.13', str(env)])
         commands.append([uv, 'pip', 'install', '--python', str(python), '--only-binary', ':all:', '-r', str(Path(__file__).with_name('requirements-render.txt'))])
         for cmd in commands:
             try:

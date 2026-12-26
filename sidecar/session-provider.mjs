@@ -21,7 +21,7 @@ function reusable(token, now) {
 
 const privateToUser = info => process.platform === 'win32' || ((info.mode & 0o077) === 0 && info.uid === process.getuid());
 
-async function assertCredentialDirectory(path) {
+export async function assertCredentialDirectory(path) {
   const info = await lstat(dirname(path));
   if (!info.isDirectory() || info.isSymbolicLink() || !privateToUser(info)) {
     throw Object.assign(new Error('Session credentials require a private directory'), { code: 'EACCES' });

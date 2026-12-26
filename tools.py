@@ -7,6 +7,7 @@ protocol knowledge; this layer owns lifecycle, timeouts and argument mapping.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -32,10 +33,10 @@ def _resolve_token_file(cfg: dict | None = None) -> str:
     cfg = cfg if cfg is not None else _CONFIG
     configured = (cfg or {}).get("token_file")
     if configured:
-        return str(configured)
+        return str(Path(configured).expanduser())
     env_dir = os.environ.get("REMARKABLE_PLUGIN_DIR")
     if env_dir:
-        return str(Path(env_dir) / "device-token")
+        return str(Path(env_dir).expanduser() / "device-token")
     return str(_hermes_home() / "credentials" / "remarkable" / "device-token")
 
 
@@ -63,6 +64,13 @@ def _node_bin(cfg: dict | None = None) -> str:
 
 def _call_sidecar(op: str, args: dict, cfg: dict | None = None, timeout_ms: int | None = None) -> dict:
     """Run one op against a fresh sidecar process. Returns the parsed response dict."""
+    def lost_response(code, message):
+        if op in ('upload_pdf', 'upload_epub', 'mkdir', 'manage', 'enroll', 'download'):
+            return {'ok': False, 'code': 'WRITE_OUTCOME_UNKNOWN',
+                    'error': 'The write may have completed. Inspect the destination before retrying. Do not automatically repeat it.',
+                    'details': {'outcome': 'unknown', 'retry_safe': False}}
+        return {'ok': False, 'code': code, 'error': message}
+
     cfg = cfg or {}
     timeout_ms = timeout_ms or int(cfg.get("timeout_ms") or _DEFAULT_TIMEOUT_MS)
     if not _SIDECAR.exists():
@@ -74,6 +82,8 @@ def _call_sidecar(op: str, args: dict, cfg: dict | None = None, timeout_ms: int 
 
     request = json.dumps({"id": 1, "op": op, "args": args, "timeoutMs": timeout_ms})
     try:
+        # Keep the caller's working directory. Relative paths must refer to
+        # the same file in the CLI, Python preflight and the Node process.
         proc = subprocess.run(
             [_node_bin(cfg), str(_SIDECAR)],
             input=request + "\n",
@@ -82,13 +92,10 @@ def _call_sidecar(op: str, args: dict, cfg: dict | None = None, timeout_ms: int 
             encoding="utf-8",
             errors="replace",
             timeout=(timeout_ms / 1000.0) + 30,
-            cwd=str(_SIDECAR.parent),
             env=env,
         )
     except subprocess.TimeoutExpired:
-        if op in ('upload_pdf', 'upload_epub', 'mkdir', 'manage', 'enroll'):
-            return {"ok": False, "error": "The write may have completed remotely. Inspect the destination before retrying; do not automatically repeat this operation.", "code": "WRITE_OUTCOME_UNKNOWN"}
-        return {"ok": False, "error": f"sidecar timed out after {timeout_ms}ms", "code": "TIMEOUT"}
+        return lost_response('TIMEOUT', f'sidecar timed out after {timeout_ms}ms')
     except FileNotFoundError:
         return {"ok": False, "error": f"node executable not found: {_node_bin(cfg)} (Node 22+ required; set node_path in plugin config)", "code": "NO_NODE"}
 
@@ -96,8 +103,7 @@ def _call_sidecar(op: str, args: dict, cfg: dict | None = None, timeout_ms: int 
     if not stdout:
         if proc.returncode and 'ERR_MODULE_NOT_FOUND' in (proc.stderr or ''):
             return {"ok": False, "code": "CLOUD_SETUP_REQUIRED", "error": "Cloud dependencies are missing or incomplete. Run hermes remarkable setup-cloud after installing or updating this plugin, then retry a read. No cloud operation was dispatched by this failed module load."}
-        stderr_tail = " ".join((proc.stderr or "").split())[-400:]
-        return {"ok": False, "error": f"sidecar produced no response (exit {proc.returncode})" + (f": {stderr_tail}" if stderr_tail else ""), "code": "NO_RESPONSE"}
+        return lost_response('NO_RESPONSE', 'Sidecar produced no response. Check the local Node installation and sidecar setup.')
 
     # last JSON line is our response (sidecar may print debug lines earlier)
     for line in reversed(stdout.splitlines()):
@@ -107,15 +113,15 @@ def _call_sidecar(op: str, args: dict, cfg: dict | None = None, timeout_ms: int 
         try:
             payload = json.loads(line)
             if not isinstance(payload, dict) or payload.get("id") != 1 or type(payload.get("ok")) is not bool:
-                return {"ok": False, "error": "Invalid sidecar response envelope", "code": "BAD_RESPONSE"}
+                return lost_response('BAD_RESPONSE', 'Invalid sidecar response envelope')
             if payload["ok"] and not isinstance(payload.get("result"), dict):
-                return {"ok": False, "error": "Invalid sidecar result", "code": "BAD_RESPONSE"}
+                return lost_response('BAD_RESPONSE', 'Invalid sidecar result')
             if proc.returncode and payload["ok"]:
-                return {"ok": False, "error": "Sidecar exited unsuccessfully; verify remote state before retrying writes", "code": "SIDECAR_EXIT"}
+                return lost_response('SIDECAR_EXIT', 'Sidecar exited unsuccessfully')
             return payload
         except json.JSONDecodeError:
             continue
-    return {"ok": False, "error": "sidecar response was not JSON", "code": "BAD_RESPONSE"}
+    return lost_response('BAD_RESPONSE', 'sidecar response was not JSON')
 
 
 def _err(payload: dict) -> dict:
@@ -148,12 +154,12 @@ def _module(name):
     return sys.modules[key]
 
 
-def _local_list(transport, args, cfg):
+def _local_list(transport, args, cfg, *, whole=False):
     # Local transports walk the bounded library but do not filter or paginate.
     # Fetch it once before applying the public tool's name query and offset.
     if args.get('include_tags') or args.get('include_trash') or args.get('cursor'):
         return {'ok': False, 'code': 'UNSUPPORTED', 'error': 'Local listing supports name search and offsets only, not tags, trash, or cloud cursors.'}
-    limit = max(1, min(int(args.get('limit', 60)), 200))
+    limit = 10000 if whole else max(1, min(int(args.get('limit', 60)), 200))
     offset = max(0, int(args.get('offset', 0)))
     request = {'limit': 10000}
     if 'parent' in args:
@@ -175,7 +181,7 @@ def _local_list(transport, args, cfg):
             search_scope='names_only')}
 
 
-def _dispatch(op, args, cfg=None, **kwargs):
+def _dispatch(op, args, cfg=None, *, whole_local_library=False, **kwargs):
     cfg = dict(_CONFIG if cfg is None else cfg)
     args = dict(args)
     transport = args.pop('transport', None) or cfg.get('transport', 'cloud')
@@ -185,7 +191,7 @@ def _dispatch(op, args, cfg=None, **kwargs):
         if cfg.get('ssh_identity') == '':
             cfg.pop('ssh_identity')
         if op == 'list':
-            return _local_list(transport, args, cfg)
+            return _local_list(transport, args, cfg, whole=whole_local_library)
         if op in ('upload_pdf', 'upload_epub'):
             args['kind'] = op.removeprefix('upload_')
             op = 'upload'
@@ -202,8 +208,8 @@ def _simple(op, args, kwargs):
 
 
 def remarkable_mkdir(args, **kwargs):
-    if not str(args.get('name', '')).strip():
-        return json.dumps({'error': 'name required', 'code': 'BAD_ARGS'})
+    if not isinstance(args.get('name'), str) or not args['name'].strip() or not isinstance(args.get('parent'), str):
+        return json.dumps({'error': 'name and explicit parent required. Use an empty string for root.', 'code': 'BAD_ARGS'})
     return _simple('mkdir', args, kwargs)
 
 
@@ -212,16 +218,44 @@ def remarkable_manage(args, **kwargs):
         return json.dumps({'error': 'Confirm the specific document change with the user first.', 'code': 'CONFIRM_REQUIRED'})
     if args.get('action') not in ('rename', 'move', 'trash', 'restore') or not args.get('id'):
         return json.dumps({'error': 'id and action rename/move/trash/restore required; permanent deletion is not supported.', 'code': 'BAD_ARGS'})
+    if args['action'] in ('move', 'restore') and not isinstance(args.get('parent'), str):
+        return json.dumps({'error': 'move and restore require an explicit parent. Use an empty string for root.', 'code': 'BAD_ARGS'})
     return _simple('manage', args, kwargs)
+
+
+def _local_backup_owner(transport, cfg):
+    # Local protocols expose an endpoint but no reliable hardware serial.
+    # Keep hostnames, usernames and connection settings out of manifests.
+    if transport == 'usb':
+        endpoint = str(cfg.get('usb_url', 'http://10.11.99.1')).rstrip('/').lower()
+    else:
+        endpoint = [str(cfg.get('ssh_host', '')).lower(), cfg.get('ssh_port', 22), cfg.get('ssh_user', 'root')]
+    encoded = json.dumps(['remarkable/local/v1', transport, endpoint], separators=(',', ':'))
+    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
 
 def remarkable_backup(args, **kwargs):
     try:
         if not args.get('destination'):
             return json.dumps({'error': 'destination required', 'code': 'BAD_ARGS'})
-        cfg = kwargs.get('config', _CONFIG)
+        cfg = dict(kwargs.get('config', _CONFIG))
+        transport = args.get('transport') or cfg.get('transport', 'cloud')
+        local_owner = _local_backup_owner(transport, cfg) if transport in ('usb', 'ssh') else None
         def invoke(op, payload):
-            return _dispatch(op, dict(payload, transport=args.get('transport')), cfg)
+            expected = payload.pop('expected_source', None)
+            if expected and (expected['transport'] != transport or (local_owner and local_owner != expected['owner'])):
+                return {'ok': False, 'code': 'BACKUP_SOURCE_MISMATCH',
+                        'error': 'Backup source changed. Use the original source or a new destination.'}
+            if transport == 'cloud':
+                payload['backup'] = True
+                if expected:
+                    payload['expected_owner'] = expected['owner']
+            # Local transports already walk the full library. Repeating that
+            # walk once per cloud-sized page wastes device I/O and can drift.
+            response = _dispatch(op, dict(payload, transport=transport), cfg, whole_local_library=(op == 'list'))
+            if local_owner and op == 'list' and response.get('ok'):
+                response['result']['backup_owner'] = local_owner
+            return response
         return json.dumps(_module('library').backup(invoke, args['destination'], args.get('parent'), args.get('max_items', 200)))
     except Exception as exc:
         return json.dumps({'error': str(exc), 'code': 'BACKUP_FAILED'})
@@ -229,6 +263,8 @@ def remarkable_backup(args, **kwargs):
 
 def remarkable_changes(args, **kwargs):
     try:
+        if 'reset' in args and not isinstance(args['reset'], bool):
+            return json.dumps({'error': 'reset must be a boolean', 'code': 'BAD_ARGS'})
         cfg = kwargs.get('config', _CONFIG)
         if (args.get('transport') or cfg.get('transport', 'cloud')) != 'cloud':
             return json.dumps({'error': 'Change snapshots are supported by cloud transport only.', 'code': 'UNSUPPORTED'})
@@ -240,7 +276,7 @@ def remarkable_changes(args, **kwargs):
         result = response['result']
         if result.get('complete', True) and 'snapshot' in result:
             _module('library').atomic_json(state, result['snapshot'])
-        result['baseline_created'] = old is None
+        result['baseline_created'] = old is None or result.get('baseline_created') is True
         # Protocol version IDs stay in durable state, not the conversational payload.
         result.pop('snapshot', None)
         return json.dumps(result)
@@ -361,13 +397,16 @@ def remarkable_list(args: dict, **kwargs) -> str:
     """List library entries (optionally filtered to one parent folder)."""
     try:
         cfg = dict(kwargs.get("config", _CONFIG))
-        side_args: dict = {"refresh": bool(args.get("refresh", False)),
-                           "include_tags": bool(args.get("include_tags", False))}
+        side_args = {}
+        for key in ("refresh", "include_tags", "include_trash"):
+            value = args.get(key, False)
+            if not isinstance(value, bool):
+                return json.dumps({"error": f"{key} must be a boolean", "code": "BAD_ARGS"})
+            side_args[key] = value
         if args.get("parent") is not None:
             side_args["parent"] = str(args["parent"])
         side_args["offset"] = max(0, int(args.get("offset", 0)))
         side_args["query"] = str(args.get("query", ""))
-        side_args["include_trash"] = bool(args.get("include_trash", False))
         limit = args.get("limit")
         if limit is not None:
             side_args["limit"] = max(1, min(int(limit), 200))
@@ -375,7 +414,11 @@ def remarkable_list(args: dict, **kwargs) -> str:
         resp = _dispatch("list", side_args, cfg)
         if not resp.get("ok"):
             return json.dumps(_err(resp))
-        return json.dumps(resp.get("result", {}))
+        # This tool pages by offset. The sidecar's backup cursor contains
+        # versions for the entire library, even for a single filtered page.
+        result = dict(resp.get("result", {}))
+        result.pop("next_cursor", None)
+        return json.dumps(result)
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"List failed: {exc}", "code": "INTERNAL"})
 
@@ -388,7 +431,7 @@ def remarkable_download(args: dict, **kwargs) -> str:
         out_path = str(args.get("out_path", "")).strip()
         if not entry_id or not out_path:
             return json.dumps({"error": "id and out_path are required", "code": "BAD_ARGS"})
-        resp = _dispatch("download", {"id": entry_id, "outPath": out_path, "transport": args.get("transport"),
+        resp = _dispatch("download", {"id": entry_id, "outPath": str(Path(out_path).expanduser()), "transport": args.get("transport"),
                                         "format": args.get("format", "original" if (args.get('transport') or cfg.get('transport', 'cloud')) == 'cloud' else 'archive'),
                                         "overwrite": args.get("overwrite") is True}, cfg)
         if not resp.get("ok"):
@@ -399,13 +442,14 @@ def remarkable_download(args: dict, **kwargs) -> str:
 
 
 def remarkable_upload(args: dict, **kwargs) -> str:
-    """Upload a local PDF/EPUB to the cloud root (add-only)."""
+    """Upload a local PDF/EPUB to an explicit destination (add-only)."""
     try:
         cfg = dict(kwargs.get("config", _CONFIG))
         path = str(args.get("path", "")).strip()
         name = str(args.get("name", "")).strip()
         if not path or not name:
             return json.dumps({"error": "path and name are required", "code": "BAD_ARGS"})
+        path = str(Path(path).expanduser())
         if not Path(path).is_file():
             return json.dumps({"error": f"file not found: {path}", "code": "NO_FILE"})
         kind = str(args.get("kind", "")).strip().lower()
